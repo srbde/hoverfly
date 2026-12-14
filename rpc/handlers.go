@@ -33,23 +33,36 @@ type rpcError struct {
 type rpcMethodFunc func(json.RawMessage) (any, *rpcError)
 
 type RPCHandler struct {
-	state  *state.State
-	debug  bool
-	strict bool
-	routes map[string]rpcMethodFunc
+	state             *state.State
+	debug             bool
+	strict            bool
+	powerdownInterval time.Duration
+	savingsInterval   time.Duration
+	routes            map[string]rpcMethodFunc
 }
 
 const maxRPCBodySize = 4 << 20
 
 func NewRPCHandler(s *state.State, debug bool, strict bool) *RPCHandler {
 	h := &RPCHandler{
-		state:  s,
-		debug:  debug,
-		strict: strict,
-		routes: make(map[string]rpcMethodFunc),
+		state:             s,
+		debug:             debug,
+		strict:            strict,
+		powerdownInterval: 7 * 24 * time.Hour,
+		savingsInterval:   3 * 24 * time.Hour,
+		routes:            make(map[string]rpcMethodFunc),
 	}
 	h.initRoutes()
 	return h
+}
+
+func (h *RPCHandler) SetIntervals(powerdownInterval, savingsInterval time.Duration) {
+	if powerdownInterval > 0 {
+		h.powerdownInterval = powerdownInterval
+	}
+	if savingsInterval > 0 {
+		h.savingsInterval = savingsInterval
+	}
 }
 
 func (h *RPCHandler) route(method string, params json.RawMessage) (any, *rpcError) {
@@ -336,8 +349,8 @@ func (h *RPCHandler) initRoutes() {
 	h.routes["condenser_api.get_expiring_vesting_delegations"] = emptyListWitnesses
 	h.routes["condenser_api.get_open_orders"] = emptyListWitnesses
 	h.routes["condenser_api.get_owner_history"] = emptyListWitnesses
-	h.routes["condenser_api.get_savings_withdraw_from"] = emptyListWitnesses
-	h.routes["condenser_api.get_savings_withdraw_to"] = emptyListWitnesses
+	h.routes["condenser_api.get_savings_withdraw_from"] = h.handleGetSavingsWithdrawFrom
+	h.routes["condenser_api.get_savings_withdraw_to"] = h.handleGetSavingsWithdrawTo
 	h.routes["condenser_api.get_vesting_delegations"] = emptyListWitnesses
 	h.routes["condenser_api.get_withdraw_routes"] = emptyListWitnesses
 	h.routes["condenser_api.get_replies_by_last_update"] = emptyListWitnesses
@@ -359,7 +372,7 @@ func (h *RPCHandler) initRoutes() {
 	h.routes["database_api.find_limit_orders"] = emptyStateFunc("database_api.find_limit_orders")
 	h.routes["database_api.find_owner_histories"] = emptyStateFunc("database_api.find_owner_histories")
 	h.routes["database_api.find_recurrent_transfers"] = emptyStateFunc("database_api.find_recurrent_transfers")
-	h.routes["database_api.find_savings_withdrawals"] = emptyStateFunc("database_api.find_savings_withdrawals")
+	h.routes["database_api.find_savings_withdrawals"] = h.handleFindSavingsWithdrawals
 	h.routes["database_api.find_vesting_delegation_expirations"] = emptyStateFunc("database_api.find_vesting_delegation_expirations")
 	h.routes["database_api.find_vesting_delegations"] = emptyStateFunc("database_api.find_vesting_delegations")
 	h.routes["database_api.find_withdraw_vesting_routes"] = emptyStateFunc("database_api.find_withdraw_vesting_routes")
@@ -371,7 +384,7 @@ func (h *RPCHandler) initRoutes() {
 	h.routes["database_api.list_hbd_conversion_requests"] = emptyStateFunc("database_api.list_hbd_conversion_requests")
 	h.routes["database_api.list_limit_orders"] = emptyStateFunc("database_api.list_limit_orders")
 	h.routes["database_api.list_owner_histories"] = emptyStateFunc("database_api.list_owner_histories")
-	h.routes["database_api.list_savings_withdrawals"] = emptyStateFunc("database_api.list_savings_withdrawals")
+	h.routes["database_api.list_savings_withdrawals"] = h.handleListSavingsWithdrawals
 	h.routes["database_api.list_vesting_delegation_expirations"] = emptyStateFunc("database_api.list_vesting_delegation_expirations")
 	h.routes["database_api.list_vesting_delegations"] = emptyStateFunc("database_api.list_vesting_delegations")
 	h.routes["database_api.list_withdraw_vesting_routes"] = emptyStateFunc("database_api.list_withdraw_vesting_routes")
@@ -459,6 +472,8 @@ type EnrichedAccountData struct {
 	ReceivedVestingShares  string        `json:"received_vesting_shares"`
 	VestingWithdrawRate    string        `json:"vesting_withdraw_rate"`
 	NextVestingWithdrawal  string        `json:"next_vesting_withdrawal"`
+	ToWithdraw             int64         `json:"to_withdraw"`
+	Withdrawn              int64         `json:"withdrawn"`
 	Owner                  Authority     `json:"owner"`
 	Active                 Authority     `json:"active"`
 	Posting                Authority     `json:"posting"`
@@ -492,6 +507,15 @@ func enrichAccount(acc state.AccountData) EnrichedAccountData {
 		savingsHbdBalance = "0.000 HBD"
 	}
 
+	vestingWithdrawRate := acc.VestingWithdrawRate
+	if vestingWithdrawRate == "" {
+		vestingWithdrawRate = "0.000000 VESTS"
+	}
+	nextVestingWithdrawal := acc.NextVestingWithdrawal
+	if nextVestingWithdrawal == "" {
+		nextVestingWithdrawal = "1970-01-01T00:00:00"
+	}
+
 	return EnrichedAccountData{
 		Name:                   acc.Name,
 		VotingPower:            acc.VotingPower,
@@ -511,8 +535,10 @@ func enrichAccount(acc state.AccountData) EnrichedAccountData {
 		RewardVestingHive:      "0.000 HIVE",
 		DelegatedVestingShares: "0.000000 VESTS",
 		ReceivedVestingShares:  "0.000000 VESTS",
-		VestingWithdrawRate:    "0.000000 VESTS",
-		NextVestingWithdrawal:  "1970-01-01T00:00:00",
+		VestingWithdrawRate:    vestingWithdrawRate,
+		NextVestingWithdrawal:  nextVestingWithdrawal,
+		ToWithdraw:             acc.ToWithdraw,
+		Withdrawn:              acc.Withdrawn,
 		Owner: Authority{
 			WeightThreshold: 1,
 			AccountAuths:    [][]any{},

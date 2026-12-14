@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/srbde/hoverfly/crypto"
 	"github.com/srbde/hoverfly/state"
 )
 
@@ -123,6 +124,7 @@ func (h *RPCHandler) handleListRCDirectDelegations(method string) (any, *rpcErro
 
 func (h *RPCHandler) handleGetConfig() (any, *rpcError) {
 	return map[string]any{
+		"HIVE_CHAIN_ID":            crypto.HiveChainID,
 		"HIVE_BLOCKCHAIN_VERSION":  "1.28.6",
 		"HIVE_BLOCKCHAIN_HARDFORK": 28,
 	}, nil

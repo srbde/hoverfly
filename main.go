@@ -22,6 +22,10 @@ func main() {
 	reset := flag.Bool("reset", false, "reset/wipe the database directory on startup")
 	debug := flag.Bool("debug", false, "enable verbose debug logging (logs every RPC call)")
 	strict := flag.Bool("strict", false, "run server in strict mode (verifies state and disables fallbacks)")
+	blockInterval := flag.Duration("block-interval", 3*time.Second, "block production interval (e.g. 1s, 3s)")
+	libLag := flag.Uint("lib-lag", 10, "blocks behind head_block_number for last_irreversible_block_num")
+	powerdownInterval := flag.Duration("powerdown-interval", 7*24*time.Hour, "powerdown tranche interval (e.g. 10s for fast devnet testing)")
+	savingsInterval := flag.Duration("savings-interval", 3*24*time.Hour, "savings withdrawal maturity interval (e.g. 10s for fast devnet testing)")
 	flag.Parse()
 
 	fmt.Println("=====================================================")
@@ -72,7 +76,11 @@ func main() {
 	defer stop()
 
 	go func() {
-		ticker := time.NewTicker(3 * time.Second)
+		interval := *blockInterval
+		if interval <= 0 {
+			interval = 3 * time.Second
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -82,20 +90,29 @@ func main() {
 				props, err := s.GetDynamicProperties()
 				if err == nil && props != nil {
 					props.HeadBlockNumber++
-					props.LastIrreversibleBlockNum = props.HeadBlockNumber - 10
+					lag := uint32(*libLag)
+					if props.HeadBlockNumber > lag {
+						props.LastIrreversibleBlockNum = props.HeadBlockNumber - lag
+					} else {
+						props.LastIrreversibleBlockNum = 0
+					}
 					props.Time = time.Now().UTC().Format("2006-01-02T15:04:05")
 					props.HeadBlockID = state.BlockID(props.HeadBlockNumber)
 					if err := s.SaveDynamicProperties(props); err != nil {
 						log.Warnf("Block Generator: failed to save dynamic properties: %v", err)
 					}
 				}
+				if err := s.ProcessScheduledWithdrawals(time.Now().UTC(), *powerdownInterval); err != nil {
+					log.Warnf("Scheduler: failed to process scheduled withdrawals: %v", err)
+				}
 			}
 		}
 	}()
-	log.Info("Block Generator: Active (producing mock blocks every 3s)")
+	log.Infof("Block Generator: Active (interval=%s, lib_lag=%d, powerdown=%s, savings=%s)", *blockInterval, *libLag, *powerdownInterval, *savingsInterval)
 
 	// 4. Set up JSON-RPC Handler
 	handler := rpc.NewRPCHandler(s, *debug, *strict)
+	handler.SetIntervals(*powerdownInterval, *savingsInterval)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
