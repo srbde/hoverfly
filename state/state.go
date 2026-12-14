@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
@@ -30,6 +32,12 @@ type AccountData struct {
 	Created           string  `json:"created"`
 	SavingsBalance    string  `json:"savings_balance"`
 	SavingsHbdBalance string  `json:"savings_hbd_balance"`
+
+	// Powerdown (withdraw_vesting) state
+	VestingWithdrawRate   string `json:"vesting_withdraw_rate,omitempty"`
+	NextVestingWithdrawal string `json:"next_vesting_withdrawal,omitempty"`
+	ToWithdraw            int64  `json:"to_withdraw,omitempty"`
+	Withdrawn             int64  `json:"withdrawn,omitempty"`
 
 	// Key fields (dynamic / rotating)
 	ActiveKey         string `json:"active_key,omitempty"`
@@ -480,4 +488,196 @@ func GenerateRandomKeyPair() (string, string, error) {
 	}
 
 	return wifStr, pubKey, nil
+}
+
+type SavingsWithdrawal struct {
+	From      string `json:"from"`
+	To        string `json:"to"`
+	Memo      string `json:"memo"`
+	RequestID uint32 `json:"request_id"`
+	Amount    string `json:"amount"`
+	Complete  string `json:"complete"`
+}
+
+func savingsWithdrawalKey(from string, requestID uint32) []byte {
+	return []byte(fmt.Sprintf("savings_wd:%s:%d", from, requestID))
+}
+
+func (s *State) SaveSavingsWithdrawal(sw *SavingsWithdrawal) error {
+	return s.db.Update(func(txn *badger.Txn) error {
+		bytes, err := json.Marshal(sw)
+		if err != nil {
+			return err
+		}
+		return txn.Set(savingsWithdrawalKey(sw.From, sw.RequestID), bytes)
+	})
+}
+
+func (s *State) DeleteSavingsWithdrawal(from string, requestID uint32) error {
+	return s.db.Update(func(txn *badger.Txn) error {
+		return txn.Delete(savingsWithdrawalKey(from, requestID))
+	})
+}
+
+func (s *State) ListSavingsWithdrawals() ([]SavingsWithdrawal, error) {
+	var list []SavingsWithdrawal
+	err := s.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = true
+		it := txn.NewIterator(opts)
+		defer it.Close()
+
+		prefix := []byte("savings_wd:")
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			var sw SavingsWithdrawal
+			if err := it.Item().Value(func(val []byte) error {
+				return json.Unmarshal(val, &sw)
+			}); err != nil {
+				return err
+			}
+			list = append(list, sw)
+		}
+		return nil
+	})
+	return list, err
+}
+
+func (s *State) GetSavingsWithdrawalsFrom(from string) ([]SavingsWithdrawal, error) {
+	all, err := s.ListSavingsWithdrawals()
+	if err != nil {
+		return nil, err
+	}
+	var out []SavingsWithdrawal
+	for _, sw := range all {
+		if sw.From == from {
+			out = append(out, sw)
+		}
+	}
+	return out, nil
+}
+
+func (s *State) GetSavingsWithdrawalsTo(to string) ([]SavingsWithdrawal, error) {
+	all, err := s.ListSavingsWithdrawals()
+	if err != nil {
+		return nil, err
+	}
+	var out []SavingsWithdrawal
+	for _, sw := range all {
+		if sw.To == to {
+			out = append(out, sw)
+		}
+	}
+	return out, nil
+}
+
+// ParseAssetAmount parses "12.345 HIVE" or "12.345000 VESTS" into (amount_float, symbol).
+func ParseAssetAmount(assetStr string) (float64, string, error) {
+	parts := strings.Fields(assetStr)
+	if len(parts) != 2 {
+		return 0, "", fmt.Errorf("invalid asset format: %s", assetStr)
+	}
+	val, err := strconv.ParseFloat(parts[0], 64)
+	if err != nil {
+		return 0, "", err
+	}
+	return val, parts[1], nil
+}
+
+// ProcessScheduledWithdrawals executes any due powerdown tranches and matured savings withdrawals.
+func (s *State) ProcessScheduledWithdrawals(now time.Time, powerdownInterval time.Duration) error {
+	// 1. Process due savings withdrawals
+	withdrawals, err := s.ListSavingsWithdrawals()
+	if err != nil {
+		return err
+	}
+	for _, sw := range withdrawals {
+		completeTime, err := time.Parse("2006-01-02T15:04:05", sw.Complete)
+		if err != nil || now.Before(completeTime) {
+			continue
+		}
+		val, symbol, err := ParseAssetAmount(sw.Amount)
+		if err != nil {
+			continue
+		}
+		acc, err := s.GetAccount(sw.To)
+		if err != nil || acc == nil {
+			continue
+		}
+		switch symbol {
+		case "HIVE":
+			cur, _, _ := ParseAssetAmount(acc.Balance)
+			acc.Balance = fmt.Sprintf("%.3f HIVE", cur+val)
+		case "HBD":
+			cur, _, _ := ParseAssetAmount(acc.HbdBalance)
+			acc.HbdBalance = fmt.Sprintf("%.3f HBD", cur+val)
+		}
+		if err := s.SaveAccount(acc); err != nil {
+			return err
+		}
+		if err := s.DeleteSavingsWithdrawal(sw.From, sw.RequestID); err != nil {
+			return err
+		}
+	}
+
+	// 2. Process due powerdown tranches
+	if powerdownInterval <= 0 {
+		powerdownInterval = 7 * 24 * time.Hour
+	}
+	props, err := s.GetDynamicProperties()
+	if err != nil {
+		return err
+	}
+	totalFundHive, _, _ := ParseAssetAmount(props.TotalVestingFundHive)
+	totalShares, _, _ := ParseAssetAmount(props.TotalVestingShares)
+	hivePerVest := 0.0005
+	if totalShares > 0 && totalFundHive > 0 {
+		hivePerVest = totalFundHive / totalShares
+	}
+
+	accounts, err := s.ListAccounts()
+	if err != nil {
+		return err
+	}
+	for i := range accounts {
+		acc := &accounts[i]
+		if acc.ToWithdraw <= acc.Withdrawn || acc.NextVestingWithdrawal == "" || acc.NextVestingWithdrawal == "1970-01-01T00:00:00" {
+			continue
+		}
+		nextTime, err := time.Parse("2006-01-02T15:04:05", acc.NextVestingWithdrawal)
+		if err != nil || now.Before(nextTime) {
+			continue
+		}
+		rateVests, _, err := ParseAssetAmount(acc.VestingWithdrawRate)
+		if err != nil || rateVests <= 0 {
+			continue
+		}
+		rateMicro := int64(rateVests * 1e6)
+		remaining := acc.ToWithdraw - acc.Withdrawn
+		trancheMicro := rateMicro
+		if remaining < trancheMicro {
+			trancheMicro = remaining
+		}
+		trancheVests := float64(trancheMicro) / 1e6
+		curVests, _, _ := ParseAssetAmount(acc.VestingShares)
+		if trancheVests > curVests {
+			trancheVests = curVests
+			trancheMicro = int64(trancheVests * 1e6)
+		}
+		acc.VestingShares = fmt.Sprintf("%.6f VESTS", curVests-trancheVests)
+		curHive, _, _ := ParseAssetAmount(acc.Balance)
+		acc.Balance = fmt.Sprintf("%.3f HIVE", curHive+(trancheVests*hivePerVest))
+		acc.Withdrawn += trancheMicro
+		if acc.Withdrawn >= acc.ToWithdraw || curVests-trancheVests <= 0 {
+			acc.VestingWithdrawRate = "0.000000 VESTS"
+			acc.NextVestingWithdrawal = "1970-01-01T00:00:00"
+			acc.ToWithdraw = 0
+			acc.Withdrawn = 0
+		} else {
+			acc.NextVestingWithdrawal = now.Add(powerdownInterval).UTC().Format("2006-01-02T15:04:05")
+		}
+		if err := s.SaveAccount(acc); err != nil {
+			return err
+		}
+	}
+	return nil
 }

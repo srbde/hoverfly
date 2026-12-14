@@ -418,6 +418,36 @@ func serializeOperation(opName string, bodyJSON json.RawMessage) ([]byte, error)
 		}
 		serializeString(&buf, op.Memo)
 
+	case "transfer_to_vesting":
+		writeVarint(&buf, 3)
+		var op struct {
+			From   string `json:"from"`
+			To     string `json:"to"`
+			Amount Asset  `json:"amount"`
+		}
+		if err := json.Unmarshal(bodyJSON, &op); err != nil {
+			return nil, err
+		}
+		serializeString(&buf, op.From)
+		serializeString(&buf, op.To)
+		if err := serializeAsset(&buf, op.Amount.String()); err != nil {
+			return nil, err
+		}
+
+	case "withdraw_vesting":
+		writeVarint(&buf, 4)
+		var op struct {
+			Account       string `json:"account"`
+			VestingShares Asset  `json:"vesting_shares"`
+		}
+		if err := json.Unmarshal(bodyJSON, &op); err != nil {
+			return nil, err
+		}
+		serializeString(&buf, op.Account)
+		if err := serializeAsset(&buf, op.VestingShares.String()); err != nil {
+			return nil, err
+		}
+
 	case "account_create":
 		writeVarint(&buf, 9)
 		var op struct {
@@ -469,6 +499,42 @@ func serializeOperation(opName string, bodyJSON json.RawMessage) ([]byte, error)
 			return nil, err
 		}
 		serializeString(&buf, op.Memo)
+
+	case "transfer_from_savings":
+		writeVarint(&buf, 33)
+		var op struct {
+			From      string `json:"from"`
+			RequestID uint32 `json:"request_id"`
+			To        string `json:"to"`
+			Amount    Asset  `json:"amount"`
+			Memo      string `json:"memo"`
+		}
+		if err := json.Unmarshal(bodyJSON, &op); err != nil {
+			return nil, err
+		}
+		serializeString(&buf, op.From)
+		if err := binary.Write(&buf, binary.LittleEndian, op.RequestID); err != nil {
+			return nil, err
+		}
+		serializeString(&buf, op.To)
+		if err := serializeAsset(&buf, op.Amount.String()); err != nil {
+			return nil, err
+		}
+		serializeString(&buf, op.Memo)
+
+	case "cancel_transfer_from_savings":
+		writeVarint(&buf, 34)
+		var op struct {
+			From      string `json:"from"`
+			RequestID uint32 `json:"request_id"`
+		}
+		if err := json.Unmarshal(bodyJSON, &op); err != nil {
+			return nil, err
+		}
+		serializeString(&buf, op.From)
+		if err := binary.Write(&buf, binary.LittleEndian, op.RequestID); err != nil {
+			return nil, err
+		}
 
 	case "custom_json":
 		writeVarint(&buf, 18)

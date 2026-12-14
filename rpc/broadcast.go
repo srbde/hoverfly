@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,13 +40,25 @@ func (h *RPCHandler) handleBroadcastTransaction(params json.RawMessage) (any, *r
 		return nil, &rpcError{Code: -32602, Message: "Invalid parameters"}
 	}
 
+	var recoveredKeys []string
 	if len(tx.Signatures) > 0 {
-		recoveredKeys, err := crypto.VerifySignatures(&tx, crypto.HiveChainID)
+		var err error
+		recoveredKeys, err = crypto.VerifySignatures(&tx, crypto.HiveChainID)
 		if err != nil {
 			log.Warnf("Transaction signature verification FAILED: %v", err)
 			return nil, &rpcError{Code: -32000, Message: fmt.Sprintf("signature verification failed: %v", err)}
 		}
 		log.Infof("Transaction verified successfully. Recovered signing key(s): %v", recoveredKeys)
+		for _, rawOp := range tx.Operations {
+			opName, opBody, err := crypto.ParseOperation(rawOp)
+			if err != nil {
+				return nil, &rpcError{Code: -32602, Message: fmt.Sprintf("invalid operation: %v", err)}
+			}
+			if err := h.verifyOperationAuths(opName, opBody, recoveredKeys); err != nil {
+				log.Warnf("Transaction authority check FAILED for %s: %v", opName, err)
+				return nil, &rpcError{Code: -32000, Message: fmt.Sprintf("missing required authority: %v", err)}
+			}
+		}
 	} else {
 		log.Warn("Transaction has no signatures; skipping verification in mock server (permissive mode)")
 	}
@@ -119,6 +132,46 @@ func (h *RPCHandler) handleBroadcastTransaction(params json.RawMessage) (any, *r
 				}
 				if err := json.Unmarshal(opBody, &op); err == nil {
 					h.mutateTransferToSavings(op.From, op.To, op.Amount.String())
+				}
+
+			case "transfer_to_vesting":
+				var op struct {
+					From   string       `json:"from"`
+					To     string       `json:"to"`
+					Amount crypto.Asset `json:"amount"`
+				}
+				if err := json.Unmarshal(opBody, &op); err == nil {
+					h.mutateTransferToVesting(op.From, op.To, op.Amount.String())
+				}
+
+			case "withdraw_vesting":
+				var op struct {
+					Account       string       `json:"account"`
+					VestingShares crypto.Asset `json:"vesting_shares"`
+				}
+				if err := json.Unmarshal(opBody, &op); err == nil {
+					h.mutateWithdrawVesting(op.Account, op.VestingShares.String())
+				}
+
+			case "transfer_from_savings":
+				var op struct {
+					From      string       `json:"from"`
+					RequestID uint32       `json:"request_id"`
+					To        string       `json:"to"`
+					Amount    crypto.Asset `json:"amount"`
+					Memo      string       `json:"memo"`
+				}
+				if err := json.Unmarshal(opBody, &op); err == nil {
+					h.mutateTransferFromSavings(op.From, op.RequestID, op.To, op.Amount.String(), op.Memo)
+				}
+
+			case "cancel_transfer_from_savings":
+				var op struct {
+					From      string `json:"from"`
+					RequestID uint32 `json:"request_id"`
+				}
+				if err := json.Unmarshal(opBody, &op); err == nil {
+					_ = h.state.DeleteSavingsWithdrawal(op.From, op.RequestID)
 				}
 
 			case "comment":
@@ -567,4 +620,287 @@ func getFirstPubKey(auth Authority) string {
 		}
 	}
 	return ""
+}
+
+func (h *RPCHandler) verifyOperationAuths(opName string, opBody json.RawMessage, recoveredKeys []string) error {
+	requireActive := func(account string) error {
+		if account == "" {
+			return fmt.Errorf("empty active authority account")
+		}
+		acc, err := h.state.GetAccount(account)
+		if err != nil || acc == nil {
+			return fmt.Errorf("unknown account %q for active authority", account)
+		}
+		if (acc.ActiveKey != "" && slices.Contains(recoveredKeys, acc.ActiveKey)) ||
+			(acc.OwnerKey != "" && slices.Contains(recoveredKeys, acc.OwnerKey)) {
+			return nil
+		}
+		return fmt.Errorf("missing active authority for %q", account)
+	}
+
+	requirePosting := func(account string) error {
+		if account == "" {
+			return fmt.Errorf("empty posting authority account")
+		}
+		acc, err := h.state.GetAccount(account)
+		if err != nil || acc == nil {
+			return fmt.Errorf("unknown account %q for posting authority", account)
+		}
+		if acc.PostingKey != "" && slices.Contains(recoveredKeys, acc.PostingKey) {
+			return nil
+		}
+		return fmt.Errorf("missing posting authority for %q", account)
+	}
+
+	switch opName {
+	case "custom_json":
+		var op struct {
+			RequiredAuths        []string `json:"required_auths"`
+			RequiredPostingAuths []string `json:"required_posting_auths"`
+		}
+		if err := json.Unmarshal(opBody, &op); err != nil {
+			return err
+		}
+		if len(op.RequiredAuths) == 0 && len(op.RequiredPostingAuths) == 0 {
+			return fmt.Errorf("custom_json requires at least one active or posting authority")
+		}
+		for _, acct := range op.RequiredAuths {
+			if err := requireActive(acct); err != nil {
+				return err
+			}
+		}
+		for _, acct := range op.RequiredPostingAuths {
+			if err := requirePosting(acct); err != nil {
+				return err
+			}
+		}
+		return nil
+
+	case "transfer", "transfer_to_savings", "transfer_from_savings", "cancel_transfer_from_savings", "transfer_to_vesting":
+		var op struct {
+			From string `json:"from"`
+		}
+		if err := json.Unmarshal(opBody, &op); err != nil {
+			return err
+		}
+		return requireActive(op.From)
+
+	case "withdraw_vesting":
+		var op struct {
+			Account string `json:"account"`
+		}
+		if err := json.Unmarshal(opBody, &op); err != nil {
+			return err
+		}
+		return requireActive(op.Account)
+
+	case "account_create", "account_create_with_delegation":
+		var op struct {
+			Creator string `json:"creator"`
+		}
+		if err := json.Unmarshal(opBody, &op); err != nil {
+			return err
+		}
+		return requireActive(op.Creator)
+
+	case "vote":
+		var op struct {
+			Voter string `json:"voter"`
+		}
+		if err := json.Unmarshal(opBody, &op); err != nil {
+			return err
+		}
+		return requirePosting(op.Voter)
+
+	case "comment":
+		var op struct {
+			Author string `json:"author"`
+		}
+		if err := json.Unmarshal(opBody, &op); err != nil {
+			return err
+		}
+		return requirePosting(op.Author)
+
+	default:
+		return nil
+	}
+}
+
+func (h *RPCHandler) mutateTransferToVesting(from, to, amountStr string) {
+	val, symbol, err := state.ParseAssetAmount(amountStr)
+	if err != nil || symbol != "HIVE" || val <= 0 {
+		return
+	}
+	if to == "" {
+		to = from
+	}
+	accFrom, err := h.state.GetAccount(from)
+	if err != nil || accFrom == nil {
+		return
+	}
+	curHive, _, _ := state.ParseAssetAmount(accFrom.Balance)
+	if curHive < val {
+		return
+	}
+	accFrom.Balance = fmt.Sprintf("%.3f HIVE", curHive-val)
+	_ = h.state.SaveAccount(accFrom)
+
+	accTo, err := h.state.GetAccount(to)
+	if err != nil || accTo == nil {
+		return
+	}
+	props, _ := h.state.GetDynamicProperties()
+	totalFundHive, _, _ := state.ParseAssetAmount(props.TotalVestingFundHive)
+	totalShares, _, _ := state.ParseAssetAmount(props.TotalVestingShares)
+	vestsPerHive := 2000.0
+	if totalFundHive > 0 && totalShares > 0 {
+		vestsPerHive = totalShares / totalFundHive
+	}
+	curVests, _, _ := state.ParseAssetAmount(accTo.VestingShares)
+	accTo.VestingShares = fmt.Sprintf("%.6f VESTS", curVests+(val*vestsPerHive))
+	_ = h.state.SaveAccount(accTo)
+	log.Infof("State Mutated (PowerUp): %s -> %s (%s)", from, to, amountStr)
+}
+
+func (h *RPCHandler) mutateWithdrawVesting(account, vestingSharesStr string) {
+	val, symbol, err := state.ParseAssetAmount(vestingSharesStr)
+	if err != nil || symbol != "VESTS" {
+		return
+	}
+	acc, err := h.state.GetAccount(account)
+	if err != nil || acc == nil {
+		return
+	}
+	if val <= 0 {
+		acc.VestingWithdrawRate = "0.000000 VESTS"
+		acc.NextVestingWithdrawal = "1970-01-01T00:00:00"
+		acc.ToWithdraw = 0
+		acc.Withdrawn = 0
+		_ = h.state.SaveAccount(acc)
+		log.Infof("State Mutated (Cancel Powerdown): %s", account)
+		return
+	}
+	curVests, _, _ := state.ParseAssetAmount(acc.VestingShares)
+	if val > curVests {
+		val = curVests
+	}
+	rate := val / 13.0
+	interval := h.powerdownInterval
+	if interval <= 0 {
+		interval = 7 * 24 * time.Hour
+	}
+	acc.VestingWithdrawRate = fmt.Sprintf("%.6f VESTS", rate)
+	acc.NextVestingWithdrawal = time.Now().UTC().Add(interval).Format("2006-01-02T15:04:05")
+	acc.ToWithdraw = int64(val * 1e6)
+	acc.Withdrawn = 0
+	_ = h.state.SaveAccount(acc)
+	log.Infof("State Mutated (Start Powerdown): %s (%.6f VESTS, interval=%s)", account, val, interval)
+}
+
+func (h *RPCHandler) mutateTransferFromSavings(from string, requestID uint32, to, amountStr, memo string) {
+	val, symbol, err := state.ParseAssetAmount(amountStr)
+	if err != nil || val <= 0 {
+		return
+	}
+	if to == "" {
+		to = from
+	}
+	accFrom, err := h.state.GetAccount(from)
+	if err != nil || accFrom == nil {
+		return
+	}
+	switch symbol {
+	case "HIVE":
+		cur, _, _ := state.ParseAssetAmount(accFrom.SavingsBalance)
+		if cur < val {
+			return
+		}
+		accFrom.SavingsBalance = fmt.Sprintf("%.3f HIVE", cur-val)
+	case "HBD":
+		cur, _, _ := state.ParseAssetAmount(accFrom.SavingsHbdBalance)
+		if cur < val {
+			return
+		}
+		accFrom.SavingsHbdBalance = fmt.Sprintf("%.3f HBD", cur-val)
+	default:
+		return
+	}
+	_ = h.state.SaveAccount(accFrom)
+
+	interval := h.savingsInterval
+	if interval <= 0 {
+		interval = 3 * 24 * time.Hour
+	}
+	sw := &state.SavingsWithdrawal{
+		From:      from,
+		To:        to,
+		Memo:      memo,
+		RequestID: requestID,
+		Amount:    amountStr,
+		Complete:  time.Now().UTC().Add(interval).Format("2006-01-02T15:04:05"),
+	}
+	_ = h.state.SaveSavingsWithdrawal(sw)
+	log.Infof("State Mutated (Savings Withdraw): %s -> %s (%s, req=%d, interval=%s)", from, to, amountStr, requestID, interval)
+}
+
+func (h *RPCHandler) handleGetSavingsWithdrawFrom(params json.RawMessage) (any, *rpcError) {
+	var args []string
+	if err := json.Unmarshal(params, &args); err != nil || len(args) == 0 {
+		return nil, &rpcError{Code: -32602, Message: "Invalid parameters"}
+	}
+	list, err := h.state.GetSavingsWithdrawalsFrom(args[0])
+	if err != nil {
+		return nil, &rpcError{Code: -32603, Message: err.Error()}
+	}
+	if list == nil {
+		list = []state.SavingsWithdrawal{}
+	}
+	return list, nil
+}
+
+func (h *RPCHandler) handleGetSavingsWithdrawTo(params json.RawMessage) (any, *rpcError) {
+	var args []string
+	if err := json.Unmarshal(params, &args); err != nil || len(args) == 0 {
+		return nil, &rpcError{Code: -32602, Message: "Invalid parameters"}
+	}
+	list, err := h.state.GetSavingsWithdrawalsTo(args[0])
+	if err != nil {
+		return nil, &rpcError{Code: -32603, Message: err.Error()}
+	}
+	if list == nil {
+		list = []state.SavingsWithdrawal{}
+	}
+	return list, nil
+}
+
+func (h *RPCHandler) handleFindSavingsWithdrawals(params json.RawMessage) (any, *rpcError) {
+	var args struct {
+		Account string `json:"account"`
+	}
+	_ = json.Unmarshal(params, &args)
+	var list []state.SavingsWithdrawal
+	var err error
+	if args.Account != "" {
+		list, err = h.state.GetSavingsWithdrawalsFrom(args.Account)
+	} else {
+		list, err = h.state.ListSavingsWithdrawals()
+	}
+	if err != nil {
+		return nil, &rpcError{Code: -32603, Message: err.Error()}
+	}
+	if list == nil {
+		list = []state.SavingsWithdrawal{}
+	}
+	return map[string]any{"withdrawals": list}, nil
+}
+
+func (h *RPCHandler) handleListSavingsWithdrawals(_ json.RawMessage) (any, *rpcError) {
+	list, err := h.state.ListSavingsWithdrawals()
+	if err != nil {
+		return nil, &rpcError{Code: -32603, Message: err.Error()}
+	}
+	if list == nil {
+		list = []state.SavingsWithdrawal{}
+	}
+	return map[string]any{"withdrawals": list}, nil
 }
