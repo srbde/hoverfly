@@ -653,10 +653,7 @@ func (s *State) ProcessScheduledWithdrawals(now time.Time, powerdownInterval tim
 		}
 		rateMicro := int64(rateVests * 1e6)
 		remaining := acc.ToWithdraw - acc.Withdrawn
-		trancheMicro := rateMicro
-		if remaining < trancheMicro {
-			trancheMicro = remaining
-		}
+		trancheMicro := min(remaining, rateMicro)
 		trancheVests := float64(trancheMicro) / 1e6
 		curVests, _, _ := ParseAssetAmount(acc.VestingShares)
 		if trancheVests > curVests {
